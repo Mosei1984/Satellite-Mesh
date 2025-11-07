@@ -23,7 +23,13 @@ String fsMakeOwnRecName(uint32_t origin, uint32_t seq){
   return String(buf);
 }
 
-bool fsWriteOwnRecord(uint32_t origin, uint32_t seq, const uint8_t *pl, uint16_t plen){
+String fsMakeFwdRecName(uint32_t origin, uint32_t seq){
+  char buf[64];
+  snprintf(buf, sizeof(buf), "/fwd_%08X_%08X.bin", origin, seq);
+  return String(buf);
+}
+
+bool fsWriteOwnRecord(uint32_t origin, uint32_t seq, int8_t ttl, const uint8_t *pl, uint16_t plen){
   String name = fsMakeOwnRecName(origin, seq);
   Serial.printf("fsWriteOwnRecord: trying to write %s\n", name.c_str());
   File f = SPIFFS.open(name, "w");
@@ -31,26 +37,28 @@ bool fsWriteOwnRecord(uint32_t origin, uint32_t seq, const uint8_t *pl, uint16_t
     Serial.println("fsWriteOwnRecord: open failed");
     return false;
   }
-  // Minimaler Header (origin, seq, len) + payload
+  // Header (origin, seq, ttl, len) + payload
   size_t w1 = f.write((uint8_t*)&origin, sizeof(origin));
   size_t w2 = f.write((uint8_t*)&seq, sizeof(seq));
-  size_t w3 = f.write((uint8_t*)&plen, sizeof(plen));
-  size_t w4 = f.write(pl, plen);
+  size_t w3 = f.write((uint8_t*)&ttl, sizeof(ttl));
+  size_t w4 = f.write((uint8_t*)&plen, sizeof(plen));
+  size_t w5 = f.write(pl, plen);
   f.close();
-  Serial.printf("fsWriteOwnRecord: written %d %d %d %d, total %d\n", w1, w2, w3, w4, w1+w2+w3+w4);
+  Serial.printf("fsWriteOwnRecord: written %d %d %d %d %d, total %d\n", w1, w2, w3, w4, w5, w1+w2+w3+w4+w5);
   Serial.println("fsWriteOwnRecord: wrote successfully");
   return true;
 }
 
-static bool readHeader(const String &name, uint32_t &origin, uint32_t &seq, uint16_t &plen){
+static bool readHeader(const String &name, uint32_t &origin, uint32_t &seq, int8_t &ttl, uint16_t &plen){
   File f = SPIFFS.open(name, "r");
   if(!f) return false;
-  // if(f.size() < (int)(sizeof(origin)+sizeof(seq)+sizeof(plen))) { f.close(); return false; }
+  // if(f.size() < (int)(sizeof(origin)+sizeof(seq)+sizeof(ttl)+sizeof(plen))) { f.close(); return false; }
   size_t r1 = f.read((uint8_t*)&origin, sizeof(origin));
   size_t r2 = f.read((uint8_t*)&seq, sizeof(seq));
-  size_t r3 = f.read((uint8_t*)&plen, sizeof(plen));
+  size_t r3 = f.read((uint8_t*)&ttl, sizeof(ttl));
+  size_t r4 = f.read((uint8_t*)&plen, sizeof(plen));
   f.close();
-  if(r1 != 4 || r2 != 4 || r3 != 2) return false;
+  if(r1 != 4 || r2 != 4 || r3 != 1 || r4 != 2) return false;
   return true;
 }
 
@@ -68,11 +76,10 @@ bool fsListNextPending(RecordInfo &out){
     Serial.printf("fsListNextPending: checking %s\n", name.c_str());
     if(name.startsWith("/rec_") || name.startsWith("/fwd_")){
       Serial.println("fsListNextPending: matches rec or fwd");
-      uint32_t o,s; uint16_t l;
-      if(readHeader(name, o, s, l)){
+      uint32_t o,s; int8_t t; uint16_t l;
+      if(readHeader(name, o, s, t, l)){
         Serial.println("fsListNextPending: header ok");
-        Serial.printf("file size: %d\n", f.size());
-        out.path = name; out.origin=o; out.seq=s; out.len=l;
+        out.path = name; out.origin=o; out.seq=s; out.ttl=t; out.len=l;
         out.is_foreign = name.startsWith("/fwd_");
         return true;
       } else {

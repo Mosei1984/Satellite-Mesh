@@ -29,9 +29,21 @@ uint64_t computeNextWakeMs(uint64_t current_unix_ms){
 
 void applyPeerSync(TimingState &ts, uint64_t peer_next_wake_ms, float alpha){
   if(ts.next_wake_unix_ms == 0) return;
+  
   int64_t delta = (int64_t)peer_next_wake_ms - (int64_t)ts.next_wake_unix_ms;
-  int64_t adj   = (int64_t)( (float)delta * alpha );
+  
+  // Clamp adjustment to +/- GUARD_MS
+  int64_t max_adj = (int64_t)GUARD_MS;
+  if (delta > max_adj) delta = max_adj;
+  if (delta < -max_adj) delta = -max_adj;
+  
+  int64_t adj = (int64_t)((float)delta * alpha);
   ts.next_wake_unix_ms = (uint64_t)((int64_t)ts.next_wake_unix_ms + adj);
+  
+#if DEBUG_VERBOSE
+  Serial.printf("Sync adjust: delta=%lld adj=%lld new_wake=%llu\n", 
+    delta, adj, ts.next_wake_unix_ms);
+#endif
 }
 
 void goDeepSleepUntil(uint64_t target_unix_ms){

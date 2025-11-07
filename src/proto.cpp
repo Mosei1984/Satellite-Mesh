@@ -1,4 +1,5 @@
 #include "proto.h"
+#include "dedup.h"
 
 String protoTypeToStr(uint8_t t){
   switch(t){
@@ -30,6 +31,12 @@ size_t buildHello(uint8_t *buf, size_t buflen, uint32_t origin, const HelloTimin
   if(buflen < need) return 0;
   MsgHeader h;
   h.type = MSG_TYPE_HELLO; h.origin = origin; h.seq = 0; h.ttl = 0; h.payload_len = sizeof(HelloTiming);
+  
+  uint8_t crc_data[sizeof(origin) + sizeof(HelloTiming)];
+  memcpy(crc_data, &origin, sizeof(origin));
+  memcpy(crc_data + sizeof(origin), &ht, sizeof(HelloTiming));
+  h.crc16 = g_dedup.calculateCRC16(crc_data, sizeof(crc_data));
+  
   memcpy(buf, &h, sizeof(h));
   memcpy(buf + sizeof(h), &ht, sizeof(HelloTiming));
   return need;
@@ -40,6 +47,13 @@ size_t buildData(uint8_t *buf, size_t buflen, uint32_t origin, uint32_t seq, int
   if(buflen < need) return 0;
   MsgHeader h;
   h.type = MSG_TYPE_DATA; h.origin = origin; h.seq = seq; h.ttl = ttl; h.payload_len = plen;
+  
+  uint8_t crc_data[sizeof(origin) + sizeof(seq) + plen];
+  memcpy(crc_data, &origin, sizeof(origin));
+  memcpy(crc_data + sizeof(origin), &seq, sizeof(seq));
+  memcpy(crc_data + sizeof(origin) + sizeof(seq), pl, plen);
+  h.crc16 = g_dedup.calculateCRC16(crc_data, sizeof(crc_data));
+  
   memcpy(buf, &h, sizeof(h));
   memcpy(buf + sizeof(h), pl, plen);
   return need;
@@ -50,6 +64,12 @@ size_t buildAck(uint8_t *buf, size_t buflen, uint32_t origin, uint32_t seq){
   if(buflen < need) return 0;
   MsgHeader h;
   h.type = MSG_TYPE_ACK; h.origin = origin; h.seq = seq; h.ttl = 0; h.payload_len = 0;
+  
+  uint8_t crc_data[sizeof(origin) + sizeof(seq)];
+  memcpy(crc_data, &origin, sizeof(origin));
+  memcpy(crc_data + sizeof(origin), &seq, sizeof(seq));
+  h.crc16 = g_dedup.calculateCRC16(crc_data, sizeof(crc_data));
+  
   memcpy(buf, &h, sizeof(h));
   return need;
 }

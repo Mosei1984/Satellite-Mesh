@@ -9,6 +9,7 @@ struct MsgHeader {
   uint32_t seq;              // Sequenznummer (DATA/ACK)
   int8_t   ttl;              // Hops left (DATA/ACK)
   uint16_t payload_len;      // Länge Payload
+  uint16_t crc16;            // CRC16 for deduplication
 };
 #pragma pack(pop)
 

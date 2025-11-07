@@ -21,6 +21,10 @@ static void onRecv(const uint8_t *mac, const uint8_t *incoming, int len){
   }
 
   if(h.type == MSG_TYPE_DATA){
+    if(h.ttl == 0) {
+      Serial.println("TTL=0, dropping");
+      return;
+    }
     if((size_t)len < sizeof(MsgHeader)+h.payload_len) return;
     peersUpsert(mac, false);
     if(s_data) s_data(mac, h, incoming + sizeof(MsgHeader));

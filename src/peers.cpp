@@ -18,15 +18,23 @@ bool peersUpsert(const uint8_t mac[6], bool isCentral){
       return true;
     }
   }
-  Peer x; memcpy(x.mac, mac, 6); x.isCentral = isCentral; x.lastSeenMs = millis();
+  
+  Peer x; 
+  memcpy(x.mac, mac, 6); 
+  x.isCentral = isCentral; 
+  x.lastSeenMs = millis();
   tbl.push_back(x);
-  // Add peer for unicast
-  esp_now_peer_info_t peerInfo = {};
-  memcpy(peerInfo.peer_addr, mac, 6);
-  peerInfo.channel = WIFI_CHANNEL;
-  peerInfo.encrypt = false;
-  if (esp_now_add_peer(&peerInfo) != ESP_OK) {
-    Serial.println("Failed to add peer");
+  
+  // Add peer for unicast - check if not already exists
+  if (!esp_now_is_peer_exist(mac)) {
+    esp_now_peer_info_t peerInfo = {};
+    memcpy(peerInfo.peer_addr, mac, 6);
+    peerInfo.channel = WIFI_CHANNEL;
+    peerInfo.encrypt = false;
+    esp_err_t result = esp_now_add_peer(&peerInfo);
+    if (result != ESP_OK) {
+      Serial.printf("Failed to add peer: %d\n", result);
+    }
   }
   return true;
 }
@@ -49,7 +57,12 @@ void peersPrune(uint32_t olderThanMs){
   std::vector<Peer> keep;
   keep.reserve(tbl.size());
   for(auto &p: tbl){
-    if( (now - p.lastSeenMs) <= olderThanMs) keep.push_back(p);
+    if( (now - p.lastSeenMs) <= olderThanMs) {
+      keep.push_back(p);
+    } else {
+      // Remove from ESP-NOW peer table
+      esp_now_del_peer(p.mac);
+    }
   }
   tbl.swap(keep);
 }

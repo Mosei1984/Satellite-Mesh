@@ -6,6 +6,7 @@
 #include "storage.h"
 #include "proto.h"
 #include "security.h"
+#include "dedup.h"
 #ifndef HELLO_BURSTS
   #define HELLO_BURSTS 4
 #endif
@@ -17,10 +18,57 @@ static TimingState ts;
 static uint32_t g_origin = 0;
 
 // Warten auf ACK für genau einen Datensatz
-static bool s_waitingAck = false;
-static uint32_t s_waitAckOrigin = 0;
-static uint32_t s_waitAckSeq    = 0;
-static uint64_t s_waitStartMs   = 0;
+static volatile bool s_waitingAck = false;
+static volatile uint32_t s_waitAckOrigin = 0;
+static volatile uint32_t s_waitAckSeq    = 0;
+static volatile uint64_t s_waitStartMs   = 0;
+
+// Rate limiting per origin
+struct RateLimitEntry {
+  uint32_t origin;
+  uint8_t count;
+  uint32_t window_start;
+};
+
+static RateLimitEntry rate_limits[10];
+static uint8_t rate_limit_count = 0;
+
+// Retry/backoff tracking
+static uint8_t current_retry_count = 0;
+static uint32_t last_send_attempt = 0;
+
+// ======= Rate Limiting =======
+static bool checkRateLimit(uint32_t origin) {
+  uint32_t now = millis();
+  
+  // Find or create entry
+  for (uint8_t i = 0; i < rate_limit_count; i++) {
+    if (rate_limits[i].origin == origin) {
+      // Reset window if > 60s
+      if (now - rate_limits[i].window_start > 60000UL) {
+        rate_limits[i].count = 0;
+        rate_limits[i].window_start = now;
+      }
+      
+      if (rate_limits[i].count >= RATE_LIMIT_PER_MIN) {
+        Serial.printf("Rate limit exceeded for origin %x\n", origin);
+        return false;
+      }
+      
+      rate_limits[i].count++;
+      return true;
+    }
+  }
+  
+  // New entry
+  if (rate_limit_count < 10) {
+    rate_limits[rate_limit_count].origin = origin;
+    rate_limits[rate_limit_count].count = 1;
+    rate_limits[rate_limit_count].window_start = now;
+    rate_limit_count++;
+  }
+  return true;
+}
 
 // ======= Sensor-Dummy =======
 static void makeSensorPayload(uint8_t *buf, uint16_t &plen){
@@ -40,9 +88,20 @@ static void onHello(const uint8_t *mac, const HelloTiming &ht){
 }
 
 static void onData(const uint8_t *mac, const MsgHeader &h, const uint8_t *payload){
-  Serial.printf("received DATA from %02X:%02X:%02X:%02X:%02X:%02X origin=%x seq=%d\n", mac[0],mac[1],mac[2],mac[3],mac[4],mac[5], h.origin, h.seq);
-  // Dedup einfach: existiert Datei schon?
-  String fname = String("/fwd_") + String(h.origin, HEX) + "_" + String(h.seq, HEX) + ".bin";
+  Serial.printf("received DATA from %02X:%02X:%02X:%02X:%02X:%02X origin=%x seq=%d ttl=%d\n", mac[0],mac[1],mac[2],mac[3],mac[4],mac[5], h.origin, h.seq, h.ttl);
+  
+  if (h.origin == g_origin) {
+    Serial.println("DATA from self, not forwarding");
+    return;
+  }
+  
+  int dedupResult = g_dedup.checkMessage(h.crc16, h.ttl);
+  if (dedupResult == 1) {
+    Serial.println("Duplicate DATA, dropping");
+    return;
+  }
+  
+  String fname = fsMakeFwdRecName(h.origin, h.seq);
   if(SPIFFS.exists(fname)) return;
 
   // Persistieren als „fremd“
@@ -50,12 +109,14 @@ static void onData(const uint8_t *mac, const MsgHeader &h, const uint8_t *payloa
   if(!f) return;
   f.write((uint8_t*)&h.origin, sizeof(h.origin));
   f.write((uint8_t*)&h.seq, sizeof(h.seq));
+  f.write((uint8_t*)&h.ttl, sizeof(h.ttl));
   uint16_t plen = h.payload_len;
   f.write((uint8_t*)&plen, sizeof(plen));
   f.write(payload, plen);
   f.close();
 
-  // Send ACK back to sender
+  g_dedup.addMessage(h.crc16, h.ttl);
+
   uint8_t ack_buf[sizeof(MsgHeader)];
   size_t ack_n = buildAck(ack_buf, sizeof(ack_buf), h.origin, h.seq);
   radioSendRaw(mac, ack_buf, ack_n);
@@ -64,14 +125,18 @@ static void onData(const uint8_t *mac, const MsgHeader &h, const uint8_t *payloa
 
 static void onAck(const uint8_t *mac, const MsgHeader &h){
   Serial.printf("received ACK from %02X:%02X:%02X:%02X:%02X:%02X origin=%x seq=%d\n", mac[0],mac[1],mac[2],mac[3],mac[4],mac[5], h.origin, h.seq);
-  // falls ACK für uns: eigene Datei löschen
-  String own = String("/rec_") + String(h.origin, HEX) + "_" + String(h.seq, HEX) + ".bin";
-  if(SPIFFS.exists(own)){
-    fsDelete(own);
-  }
-  // wenn wir auf genau dieses ACK warten: entsperren
+  
+  // Delete both possible custody files
+  String own = fsMakeOwnRecName(h.origin, h.seq);
+  String fwd = fsMakeFwdRecName(h.origin, h.seq);
+  
+  if(SPIFFS.exists(own)) fsDelete(own);
+  if(SPIFFS.exists(fwd)) fsDelete(fwd);
+  
+  // Check if we're waiting for this ACK
   if(s_waitingAck && s_waitAckOrigin == h.origin && s_waitAckSeq == h.seq){
     s_waitingAck = false;
+    current_retry_count = 0; // Reset retry count on successful ACK
   }
 }
 
@@ -99,10 +164,58 @@ static void sendHelloBurst(){
 
 // ======= DATA senden (an Central bevorzugt, sonst 1 Peer) =======
 static bool trySendOnePending(){
+  // Handle ACK timeout with exponential backoff
+  if (s_waitingAck) {
+    uint32_t elapsed = millis() - s_waitStartMs;
+    if (elapsed < ACK_TIMEOUT_MS) {
+      return false; // Still waiting for ACK
+    }
+    
+    // Timeout - increment retry
+    current_retry_count++;
+    uint32_t backoff_ms = min(1000UL << min((uint8_t)current_retry_count, (uint8_t)5), 30000UL);
+    
+    Serial.printf("ACK timeout, retry %d, backoff %ums\n", current_retry_count, backoff_ms);
+    
+    if (current_retry_count >= 5) {
+      Serial.println("Max retries, giving up");
+      s_waitingAck = false;
+      current_retry_count = 0;
+      return false;
+    }
+    
+    if (millis() - last_send_attempt < backoff_ms) {
+      return false; // Still in backoff period
+    }
+    
+    s_waitingAck = false; // Allow retry
+  }
+
   RecordInfo rec;
   if(!fsListNextPending(rec)) return false;
 
-  Serial.printf("trySendOnePending: rec.path=%s origin=%x seq=%x len=%d\n", rec.path.c_str(), rec.origin, rec.seq, rec.len);
+  Serial.printf("trySendOnePending: rec.path=%s origin=%x seq=%x len=%d ttl=%d\n", rec.path.c_str(), rec.origin, rec.seq, rec.len, rec.ttl);
+  
+  // Apply rate limiting
+  if (!checkRateLimit(rec.origin)) {
+    Serial.println("Rate limited, skipping");
+    return false;
+  }
+  
+  // Check and decrement TTL for forwarding
+  int8_t forward_ttl;
+  if (rec.is_foreign) {
+    forward_ttl = rec.ttl - 1;
+    if (forward_ttl <= 0) {
+      Serial.println("TTL expired, deleting");
+      fsDelete(rec.path);
+      return false;
+    }
+  } else {
+    // Own record, use configured TTL
+    forward_ttl = TTL_DATA;
+  }
+  
   // Lade Payload
   File f = SPIFFS.open(rec.path, "r");
   if(!f) {
@@ -110,12 +223,13 @@ static bool trySendOnePending(){
     return false;
   }
   Serial.println("trySendOnePending: opened");
-  uint32_t o; uint32_t s; uint16_t plen;
+  uint32_t o; uint32_t s; int8_t t; uint16_t plen;
   size_t r1 = f.read((uint8_t*)&o, sizeof(o));
   size_t r2 = f.read((uint8_t*)&s, sizeof(s));
-  size_t r3 = f.read((uint8_t*)&plen, sizeof(plen));
-  Serial.printf("read sizes: %d %d %d, o=%x s=%x plen=%d\n", r1, r2, r3, o, s, plen);
-  if(r1 != 4 || r2 != 4 || r3 != 2) {
+  size_t r3 = f.read((uint8_t*)&t, sizeof(t));
+  size_t r4 = f.read((uint8_t*)&plen, sizeof(plen));
+  Serial.printf("read sizes: %d %d %d %d, o=%x s=%x ttl=%d plen=%d\n", r1, r2, r3, r4, o, s, t, plen);
+  if(r1 != 4 || r2 != 4 || r3 != 1 || r4 != 2) {
     Serial.println("read failed");
     f.close();
     return false;
@@ -126,8 +240,11 @@ static bool trySendOnePending(){
 
   // Paket bauen
   uint8_t buf[sizeof(MsgHeader)+250]; // Achtung: ESP-NOW nutzlast ~ ≤ 250B
-  if(plen > 250) plen = 250; // (Chunking später)
-  size_t n = buildData(buf, sizeof(buf), o, s, TTL_DATA, payload.get(), plen);
+  if(plen > 250) {
+    Serial.println("ERROR: record too large, needs chunking");
+    return false;
+  }
+  size_t n = buildData(buf, sizeof(buf), o, s, forward_ttl, payload.get(), plen);
   Serial.printf("built data packet n=%d\n", n);
 
   // Ziel: Central -> sonst first peer -> notfalls broadcast
@@ -149,6 +266,7 @@ static bool trySendOnePending(){
     // auf ACK warten
     s_waitingAck = true; s_waitAckOrigin = o; s_waitAckSeq = s;
     s_waitStartMs = millis();
+    last_send_attempt = millis(); // Record send attempt for backoff
     Serial.println("waiting ack");
   } else {
     Serial.println("send failed");
@@ -163,7 +281,7 @@ static void makeOneOwnRecord(){
 
   // einfache Sequenz: aus RTC-State (oder hochzählen, wenn leer)
   ts.seq_counter++;
-  fsWriteOwnRecord(g_origin, ts.seq_counter, pl, plen);
+  fsWriteOwnRecord(g_origin, ts.seq_counter, TTL_DATA, pl, plen);
 }
 
 // ======= Setup / Loop =======
@@ -199,10 +317,13 @@ void schedulerLoop(){
   Serial.println("Listen phase start");
 #endif
   uint32_t listen_target = LISTEN_MS;
+  // Sanity: don't listen longer than half the superframe
+  if (listen_target > SUPERFRAME_MS / 2) {
+    listen_target = SUPERFRAME_MS / 2;
+  }
   Serial.printf("Listen target: %u ms\n", listen_target);
-  uint64_t end_listen = millis() + listen_target;
-  Serial.printf("end_listen: %llu, current millis: %lu\n", end_listen, millis());
-  while(millis() < end_listen){
+  uint32_t start = millis();
+  while((uint32_t)(millis() - start) < listen_target){
     delay(10);
   }
   Serial.printf("Listen phase end, millis: %lu\n", millis());
@@ -218,11 +339,11 @@ void schedulerLoop(){
 
   // 4) Senden (max DATA_PER_WAKE) + auf ACK warten
 int sentCount = 0;
-  uint64_t data_end = millis() + DATA_WINDOW_MS;
+  uint32_t data_start = millis();
 #if DEBUG_VERBOSE
   Serial.println("DATA window");
 #endif
-  while( (millis() < data_end) && (sentCount < DATA_PER_WAKE) ){
+  while( ((uint32_t)(millis() - data_start) < DATA_WINDOW_MS) && (sentCount < DATA_PER_WAKE) ){
     if(!s_waitingAck){
       if(trySendOnePending()){
         sentCount++;
@@ -248,6 +369,7 @@ int sentCount = 0;
 
   fsGcIfNeeded();
   peersPrune(5UL * 60UL * 1000UL);
+  g_dedup.cleanup();
 
   uint64_t now_unix = unixMillisNow();
   if(ts.next_wake_unix_ms < now_unix + 5000){
